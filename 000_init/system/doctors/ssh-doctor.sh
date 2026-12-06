@@ -36,7 +36,7 @@ set -u
 # ------------------------------------------------------------------------------
 # Global State & Defaults
 # ------------------------------------------------------------------------------
-SCRIPT_VERSION="1.2.0"
+SCRIPT_VERSION="1.1.0"
 MODE=""                  # "local" or "vps"
 TARGET_HOST=""
 TARGET_USER=""
@@ -49,14 +49,6 @@ NON_INTERACTIVE=false
 USE_COLOR=true
 REPORT_FILE=""
 REPORT_FORMAT=""         # "text", "md", or "json"
-
-# IP & Connection Diagnostic State
-RESOLVED_IP=""
-IP_FAMILY=""             # "ipv4", "ipv6", or "unknown"
-IP_CLASS=""              # "public", "private (RFC1918)", "loopback", etc.
-PORT_STATUS="unknown"    # "open", "refused", "timeout", "unreachable", "unknown"
-HANDSHAKE_STAGE="not-run" # "not-run", "tcp-failed", "banner-failed", "kex-failed", "hostkey-failed", "auth-failed", "connected"
-CONNECTION_VERDICT="UNKNOWN"
 
 OS_TYPE="$(uname -s)"
 BACKUP_SUFFIX=".bak.$(date +%Y%m%d_%H%M%S)"
@@ -297,7 +289,7 @@ command_exists() {
     command -v "$1" >/dev/null 2>&1
 }
 
-# Check if a string is a valid IPv4 address (avoiding octal interpretation).
+# Check if a string is a valid IPv4 address.
 is_ipv4() {
     local ip="$1"
     [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
@@ -306,34 +298,9 @@ is_ipv4() {
     read -ra octets <<< "$ip"
     local o
     for o in "${octets[@]}"; do
-        [[ "$o" =~ ^(0|[1-9][0-9]{0,2})$ ]] || return 1
-        (( 10#$o >= 0 && 10#$o <= 255 )) || return 1
+        (( o >= 0 && o <= 255 )) || return 1
     done
     return 0
-}
-
-# Classify an IPv4 address range for diagnostic context.
-classify_ipv4() {
-    local ip="$1"
-    local IFS='.'
-    local -a octets
-    read -ra octets <<< "$ip"
-    local a=$((10#${octets[0]}))
-    local b=$((10#${octets[1]}))
-
-    if (( a == 127 )); then
-        printf "loopback"
-    elif (( a == 10 )) || (( a == 172 && b >= 16 && b <= 31 )) || (( a == 192 && b == 168 )); then
-        printf "private (RFC1918)"
-    elif (( a == 100 && b >= 64 && b <= 127 )); then
-        printf "cgnat (RFC6598)"
-    elif (( a == 169 && b == 254 )); then
-        printf "link-local"
-    elif (( a == 0 || a >= 224 )); then
-        printf "reserved/multicast"
-    else
-        printf "public"
-    fi
 }
 
 # Expand leading ~ in paths.
@@ -467,44 +434,6 @@ choose_mode() {
 # LOCAL MODE DIAGNOSTICS & FIXES
 # ==============================================================================
 
-# Resolve ~/.ssh/config alias/defaults for TARGET_HOST via `ssh -G`.
-resolve_ssh_config_target() {
-    local ssh_cfg="$HOME/.ssh/config"
-    if [[ ! -f "$ssh_cfg" ]] || ! command_exists ssh; then
-        return 0
-    fi
-    local cfg_dump
-    cfg_dump="$(ssh -G "$TARGET_HOST" 2>/dev/null || true)"
-    if [[ -z "$cfg_dump" ]]; then
-        return 0
-    fi
-
-    local cfg_hostname cfg_user cfg_port cfg_identity
-    cfg_hostname="$(printf "%s\n" "$cfg_dump" | awk '/^hostname /{print $2; exit}')"
-    cfg_user="$(printf "%s\n" "$cfg_dump" | awk '/^user /{print $2; exit}')"
-    cfg_port="$(printf "%s\n" "$cfg_dump" | awk '/^port /{print $2; exit}')"
-    cfg_identity="$(printf "%s\n" "$cfg_dump" | awk '/^identityfile /{print $2; exit}')"
-
-    if [[ -n "$cfg_hostname" && "$cfg_hostname" != "$TARGET_HOST" ]]; then
-        log_info "Found SSH config alias '$TARGET_HOST' -> HostName: $cfg_hostname"
-        TARGET_ALIAS="$TARGET_HOST"
-        TARGET_HOST="$cfg_hostname"
-    fi
-    if [[ -z "$TARGET_USER" && -n "$cfg_user" ]]; then
-        TARGET_USER="$cfg_user"
-    fi
-    if [[ -z "$TARGET_PORT" && -n "$cfg_port" ]]; then
-        TARGET_PORT="$cfg_port"
-    fi
-    if [[ -z "$TARGET_KEY" && -n "$cfg_identity" ]]; then
-        local expanded_id
-        expanded_id="$(expand_path "$cfg_identity")"
-        if [[ -f "$expanded_id" ]]; then
-            TARGET_KEY="$expanded_id"
-        fi
-    fi
-}
-
 gather_local_inputs() {
     section_header "Step 1: Connection Details"
     echo "Let's gather a few details about the VPS you are trying to reach."
@@ -524,7 +453,34 @@ gather_local_inputs() {
         fi
     done
 
-    resolve_ssh_config_target
+    # Check if TARGET_HOST is an alias in ~/.ssh/config
+    local ssh_cfg="$HOME/.ssh/config"
+    if [[ -f "$ssh_cfg" ]]; then
+        local resolved_line
+        if command_exists ssh; then
+            # Use ssh -G to inspect how OpenSSH resolves this host/alias
+            local cfg_dump
+            cfg_dump="$(ssh -G "$TARGET_HOST" 2>/dev/null || true)"
+            if [[ -n "$cfg_dump" ]]; then
+                local cfg_hostname cfg_user cfg_port
+                cfg_hostname="$(printf "%s\n" "$cfg_dump" | awk '/^hostname /{print $2; exit}')"
+                cfg_user="$(printf "%s\n" "$cfg_dump" | awk '/^user /{print $2; exit}')"
+                cfg_port="$(printf "%s\n" "$cfg_dump" | awk '/^port /{print $2; exit}')"
+
+                if [[ -n "$cfg_hostname" && "$cfg_hostname" != "$TARGET_HOST" ]]; then
+                    log_info "Found SSH config alias '$TARGET_HOST' -> HostName: $cfg_hostname"
+                    TARGET_ALIAS="$TARGET_HOST"
+                    TARGET_HOST="$cfg_hostname"
+                fi
+                if [[ -z "$TARGET_USER" && -n "$cfg_user" ]]; then
+                    TARGET_USER="$cfg_user"
+                fi
+                if [[ -z "$TARGET_PORT" && -n "$cfg_port" ]]; then
+                    TARGET_PORT="$cfg_port"
+                fi
+            fi
+        fi
+    fi
 
     if [[ -z "$TARGET_USER" ]]; then
         echo ""
@@ -568,8 +524,7 @@ check_local_ssh_client() {
         add_root_cause "OpenSSH client is missing on your local machine."
         if ask_yes_no "Would you like me to install the OpenSSH client now?" "Y"; then
             if command_exists apt-get; then
-                run_fix_cmd "Update apt package index" sudo apt-get update && \
-                    run_fix_cmd "Install openssh-client via apt" sudo apt-get install -y openssh-client
+                run_fix_cmd "Install openssh-client via apt" sudo apt-get update && sudo apt-get install -y openssh-client
             elif command_exists dnf; then
                 run_fix_cmd "Install openssh-clients via dnf" sudo dnf install -y openssh-clients
             elif command_exists yum; then
@@ -808,250 +763,107 @@ check_local_ssh_keys_and_agent() {
     fi
 }
 
-resolve_target_ip() {
-    RESOLVED_IP=""
-    IP_FAMILY="unknown"
-    IP_CLASS="unknown"
+check_network_and_dns() {
+    section_header "Step 4: DNS, Network & Port Reachability"
 
+    local resolved_ip=""
     if is_ipv4 "$TARGET_HOST"; then
-        RESOLVED_IP="$TARGET_HOST"
-        IP_FAMILY="ipv4"
-        IP_CLASS="$(classify_ipv4 "$RESOLVED_IP")"
-        log_pass "Target '$TARGET_HOST' is a valid IPv4 address (${IP_CLASS})."
-        return 0
+        resolved_ip="$TARGET_HOST"
+        log_pass "Target '$TARGET_HOST' is a valid IPv4 address."
     elif [[ "$TARGET_HOST" == *:* ]]; then
-        RESOLVED_IP="$TARGET_HOST"
-        IP_FAMILY="ipv6"
-        IP_CLASS="ipv6"
+        resolved_ip="$TARGET_HOST"
         log_info "Target '$TARGET_HOST' looks like an IPv6 address."
-        return 0
-    fi
+    else
+        log_info "Resolving hostname '$TARGET_HOST'..."
+        if command_exists getent; then
+            resolved_ip="$(getent ahosts "$TARGET_HOST" 2>/dev/null | awk '{print $1; exit}')"
+        elif command_exists dig; then
+            resolved_ip="$(dig +short "$TARGET_HOST" 2>/dev/null | head -n1)"
+        elif command_exists host; then
+            resolved_ip="$(host "$TARGET_HOST" 2>/dev/null | awk '/has address/{print $4; exit}')"
+        elif command_exists nslookup; then
+            resolved_ip="$(nslookup "$TARGET_HOST" 2>/dev/null | awk '/^Address: /{print $2}' | tail -n1)"
+        elif command_exists python3; then
+            resolved_ip="$(python3 -c "import socket,sys; print(socket.gethostbyname(sys.argv[1]))" "$TARGET_HOST" 2>/dev/null || true)"
+        fi
 
-    log_info "Resolving hostname '$TARGET_HOST'..."
-    if command_exists getent; then
-        RESOLVED_IP="$(getent ahosts "$TARGET_HOST" 2>/dev/null | awk '{print $1; exit}')"
-    elif command_exists dig; then
-        RESOLVED_IP="$(dig +short "$TARGET_HOST" 2>/dev/null | head -n1)"
-    elif command_exists host; then
-        RESOLVED_IP="$(host "$TARGET_HOST" 2>/dev/null | awk '/has address/{print $4; exit}')"
-    elif command_exists nslookup; then
-        RESOLVED_IP="$(nslookup "$TARGET_HOST" 2>/dev/null | awk '/^Address: /{print $2}' | tail -n1)"
-    elif command_exists python3; then
-        RESOLVED_IP="$(python3 -c "import socket,sys; print(socket.gethostbyname(sys.argv[1]))" "$TARGET_HOST" 2>/dev/null || true)"
-    fi
-
-    if [[ -z "$RESOLVED_IP" ]]; then
-        log_fail "Could not resolve hostname '$TARGET_HOST' to an IP address."
-        log_explain "Either the domain name has a typo, DNS records aren't set up yet, or your local internet/DNS is down."
-        add_root_cause "DNS resolution failed for '$TARGET_HOST'."
-        add_manual_step "Verify the domain spelling or try connecting directly with your VPS's numeric IP address."
-        CONNECTION_VERDICT="DNS_FAILED"
-        return 1
-    fi
-
-    if is_ipv4 "$RESOLVED_IP"; then
-        IP_FAMILY="ipv4"
-        IP_CLASS="$(classify_ipv4 "$RESOLVED_IP")"
-    elif [[ "$RESOLVED_IP" == *:* ]]; then
-        IP_FAMILY="ipv6"
-        IP_CLASS="ipv6"
-    fi
-    log_pass "Hostname '$TARGET_HOST' resolves to $RESOLVED_IP (${IP_CLASS})."
-    return 0
-}
-
-check_ip_routing_and_path() {
-    local target_ip="$1"
-
-    if [[ "$IP_CLASS" == "private (RFC1918)" || "$IP_CLASS" == "cgnat (RFC6598)" || "$IP_CLASS" == "link-local" ]]; then
-        log_warn "IP $target_ip is a $IP_CLASS address (not routable on the public internet)."
-        log_explain "Make sure you are on the same LAN, VPC, or VPN tunnel as this IP."
-    elif [[ "$IP_CLASS" == "reserved/multicast" ]]; then
-        log_fail "IP $target_ip is in a reserved/multicast range and cannot be used for SSH."
-        add_root_cause "Target IP $target_ip is a $IP_CLASS address."
-        CONNECTION_VERDICT="NETWORK_UNREACHABLE"
-        return 1
-    fi
-
-    # Check local routing table to the target IP
-    local route_info=""
-    if [[ "$OS_TYPE" == "Darwin" ]] && command_exists route; then
-        route_info="$(route -n get "$target_ip" 2>&1 || true)"
-        if echo "$route_info" | grep -qiE "not in table|no route"; then
-            log_fail "No local network route to $target_ip."
-            add_root_cause "Local routing table has no route to $target_ip."
-            CONNECTION_VERDICT="NETWORK_UNREACHABLE"
+        if [[ -z "$resolved_ip" ]]; then
+            log_fail "Could not resolve hostname '$TARGET_HOST' to an IP address."
+            log_explain "Either the domain name has a typo, DNS records aren't set up yet, or your local internet/DNS is down."
+            add_root_cause "DNS resolution failed for '$TARGET_HOST'."
+            add_manual_step "Verify the domain spelling or try connecting directly with your VPS's numeric IP address."
             return 1
-        fi
-        local iface gw
-        iface="$(printf "%s\n" "$route_info" | awk '/interface:/{print $2; exit}')"
-        gw="$(printf "%s\n" "$route_info" | awk '/gateway:/{print $2; exit}')"
-        log_info "Local route to $target_ip: interface=${iface:-unknown}${gw:+, gateway=$gw}"
-        if [[ "$iface" =~ ^(utun|tun|tap|wg|ppp) ]]; then
-            log_warn "Traffic to $target_ip routes through VPN/tunnel interface '$iface'."
-        fi
-    elif command_exists ip; then
-        route_info="$(ip route get "$target_ip" 2>&1 || true)"
-        if echo "$route_info" | grep -qiE "unreachable|network is unreachable|invalid"; then
-            log_fail "No local network route to $target_ip ($route_info)."
-            add_root_cause "Local routing table has no route to $target_ip."
-            add_manual_step "Check your local network connection, default gateway, or VPN status."
-            CONNECTION_VERDICT="NETWORK_UNREACHABLE"
-            return 1
-        elif [[ -n "$route_info" ]]; then
-            local one_line_route
-            one_line_route="$(printf "%s" "$route_info" | head -n1 | tr -s ' ')"
-            log_info "Local route to $target_ip: $one_line_route"
-            if [[ "$one_line_route" =~ dev[[:space:]]+(tun|tap|wg|tailscale|zt|ppp) ]]; then
-                log_warn "Traffic to $target_ip routes through VPN/tunnel interface '${BASH_REMATCH[1]}*'."
-            fi
-        fi
-    fi
-
-    # Quick ICMP ping check (informational only; many servers/firewalls drop ICMP)
-    if command_exists ping; then
-        local ping_rc=1
-        if [[ "$OS_TYPE" == "Darwin" ]]; then
-            ping -c 2 -W 2000 "$target_ip" >/dev/null 2>&1 && ping_rc=0
         else
-            ping -c 2 -W 2 "$target_ip" >/dev/null 2>&1 && ping_rc=0
-        fi
-        if [[ $ping_rc -eq 0 ]]; then
-            log_pass "ICMP ping to $target_ip succeeded (host is online and reachable at IP layer)."
-        else
-            log_info "ICMP ping to $target_ip did not reply (normal if ICMP is firewalled; testing TCP next)."
+            log_pass "Hostname '$TARGET_HOST' resolves to $resolved_ip."
         fi
     fi
 
-    return 0
-}
-
-run_traceroute_diagnostic() {
-    local target_ip="$1"
-    if command_exists traceroute; then
-        log_info "Running short hop trace (max 8 hops) to $target_ip..."
-        traceroute -n -m 8 -w 2 "$target_ip" 2>/dev/null | head -n 10 | sed 's/^/         /' || true
-    elif command_exists tracepath; then
-        log_info "Running short path trace (max 8 hops) to $target_ip..."
-        tracepath -n -m 8 "$target_ip" 2>/dev/null | head -n 10 | sed 's/^/         /' || true
-    fi
-}
-
-probe_tcp_port() {
-    local target="$1"
-    local port="$2"
+    # TCP port reachability test
+    log_info "Testing TCP connection to ${TARGET_HOST}:${TARGET_PORT} (5s timeout)..."
+    local port_status="unknown"
     local port_err=""
-    PORT_STATUS="unknown"
 
-    if command_exists python3; then
-        port_err="$(python3 -c "
-import socket, sys, errno
-host, port = sys.argv[1], int(sys.argv[2])
-infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-last_err = None
-for fam, stype, proto, _, sa in infos:
-    s = socket.socket(fam, stype, proto)
-    s.settimeout(5)
-    try:
-        s.connect(sa)
-        print('OPEN')
-        s.close()
-        sys.exit(0)
-    except ConnectionRefusedError:
-        last_err = ('REFUSED', 2)
-    except OSError as e:
-        if e.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH):
-            last_err = ('UNREACHABLE', 3)
-        else:
-            last_err = ('TIMEOUT', 1)
-    finally:
-        s.close()
-if last_err:
-    print(last_err[0])
-    sys.exit(last_err[1])
-sys.exit(1)
-" "$target" "$port" 2>&1)"
-        local py_rc=$?
-        case $py_rc in
-            0) PORT_STATUS="open" ;;
-            2) PORT_STATUS="refused" ;;
-            3) PORT_STATUS="unreachable" ;;
-            *) PORT_STATUS="timeout" ;;
-        esac
-    elif command_exists nc; then
-        port_err="$(nc -z -w 5 "$target" "$port" 2>&1)"
+    if command_exists nc; then
+        port_err="$(nc -zv -w 5 "$TARGET_HOST" "$TARGET_PORT" 2>&1)"
         local nc_rc=$?
         if [[ $nc_rc -eq 0 ]]; then
-            PORT_STATUS="open"
+            port_status="open"
         elif echo "$port_err" | grep -qiE "refused"; then
-            PORT_STATUS="refused"
-        elif echo "$port_err" | grep -qiE "no route|unreachable"; then
-            PORT_STATUS="unreachable"
+            port_status="refused"
         else
-            PORT_STATUS="timeout"
+            port_status="timeout"
+        fi
+    elif command_exists python3; then
+        port_err="$(python3 -c "
+import socket, sys
+s = socket.socket()
+s.settimeout(5)
+try:
+    s.connect((sys.argv[1], int(sys.argv[2])))
+    print('OPEN')
+except ConnectionRefusedError:
+    print('REFUSED')
+    sys.exit(2)
+except Exception as e:
+    print('ERR:', e)
+    sys.exit(1)
+finally:
+    s.close()
+" "$TARGET_HOST" "$TARGET_PORT" 2>&1)"
+        local py_rc=$?
+        if [[ $py_rc -eq 0 ]]; then
+            port_status="open"
+        elif [[ $py_rc -eq 2 ]]; then
+            port_status="refused"
+        else
+            port_status="timeout"
         fi
     else
         # Fallback to bash /dev/tcp
-        if timeout 5 bash -c "exec 3<>/dev/tcp/${target}/${port}" 2>/dev/null; then
-            PORT_STATUS="open"
+        if timeout 5 bash -c "exec 3<>/dev/tcp/${TARGET_HOST}/${TARGET_PORT}" 2>/dev/null; then
+            port_status="open"
         else
-            PORT_STATUS="timeout"
+            port_status="timeout"
         fi
     fi
-}
 
-check_network_and_dns() {
-    section_header "Step 4: IP Resolution, Routing & Port Reachability"
-
-    if ! resolve_target_ip; then
-        HANDSHAKE_STAGE="tcp-failed"
-        return 1
-    fi
-
-    if ! check_ip_routing_and_path "$RESOLVED_IP"; then
-        HANDSHAKE_STAGE="tcp-failed"
-        return 1
-    fi
-
-    # TCP port reachability test against the resolved IP
-    log_info "Testing TCP connection to ${RESOLVED_IP}:${TARGET_PORT} (5s timeout)..."
-    probe_tcp_port "$RESOLVED_IP" "$TARGET_PORT"
-
-    case "$PORT_STATUS" in
+    case "$port_status" in
         open)
-            log_pass "Port ${TARGET_PORT} on ${RESOLVED_IP} is OPEN and reachable!"
-            return 0
+            log_pass "Port ${TARGET_PORT} on ${TARGET_HOST} is OPEN and reachable!"
             ;;
         refused)
-            log_fail "Connection to ${RESOLVED_IP}:${TARGET_PORT} was REFUSED."
-            log_explain "Your packets reached the host, but nothing is listening on port ${TARGET_PORT}."
-            add_root_cause "Host ${RESOLVED_IP} refused connection on port ${TARGET_PORT} (sshd stopped, crashed, or listening on a different port)."
+            log_fail "Connection to ${TARGET_HOST}:${TARGET_PORT} was REFUSED."
+            log_explain "Your packets reached the VPS, but nothing is listening on port ${TARGET_PORT}."
+            add_root_cause "VPS refused connection on port ${TARGET_PORT} (sshd is stopped, crashed, or listening on a different port)."
             add_manual_step "Open your VPS provider's Web Console and run 'ssh-doctor.sh --vps' (or check 'systemctl status ssh' and 'ss -tlnp')."
-            HANDSHAKE_STAGE="tcp-failed"
-            CONNECTION_VERDICT="PORT_REFUSED"
-            return 1
             ;;
-        unreachable)
-            log_fail "Network/Host UNREACHABLE for ${RESOLVED_IP}:${TARGET_PORT}."
-            log_explain "Packets could not be routed to ${RESOLVED_IP} (local routing, VPN, or upstream ICMP unreachable)."
-            add_root_cause "Host ${RESOLVED_IP} is unreachable on the network."
-            run_traceroute_diagnostic "$RESOLVED_IP"
-            add_manual_step "Check your local internet/VPN connection and verify the target IP (${RESOLVED_IP}) is online."
-            HANDSHAKE_STAGE="tcp-failed"
-            CONNECTION_VERDICT="NETWORK_UNREACHABLE"
-            return 1
-            ;;
-        timeout|*)
-            log_fail "Connection to ${RESOLVED_IP}:${TARGET_PORT} TIMED OUT (filtered/blocked)."
-            log_explain "No response came back. Usually a firewall (VPS ufw/iptables, Cloud Security Group, or local VPN/ISP) is dropping packets, or the host is powered off."
-            add_root_cause "Port ${TARGET_PORT} on ${RESOLVED_IP} timed out (blocked by firewall/cloud security group, wrong IP, or host offline)."
-            run_traceroute_diagnostic "$RESOLVED_IP"
+        timeout)
+            log_fail "Connection to ${TARGET_HOST}:${TARGET_PORT} TIMED OUT (filtered/blocked)."
+            log_explain "No response came back. Usually a firewall (VPS ufw/iptables, Cloud Security Group, or local VPN/ISP) is dropping packets, or the VPS is powered off."
+            add_root_cause "Port ${TARGET_PORT} on ${TARGET_HOST} timed out (blocked by firewall/cloud security group, wrong IP, or VPS offline)."
             add_manual_step "1) Check your VPS provider dashboard: ensure the VPS is Running and its Cloud Firewall / Security Group allows inbound TCP port ${TARGET_PORT}."
             add_manual_step "2) If using a VPN or corporate/school Wi-Fi, try disconnecting VPN or testing on a mobile hotspot."
             add_manual_step "3) Open your VPS Web Console and run 'ssh-doctor.sh --vps' to check ufw/iptables."
-            HANDSHAKE_STAGE="tcp-failed"
-            CONNECTION_VERDICT="PORT_TIMEOUT"
-            return 1
             ;;
     esac
 }
@@ -1116,83 +928,85 @@ check_known_hosts() {
     fi
 }
 
-classify_ssh_probe_failure() {
-    local probe_log="$1"
+run_ssh_probe() {
+    section_header "Step 6: Deep SSH Handshake Diagnosis (ssh -vvv)"
+    if ! command_exists ssh; then
+        log_warn "Skipping SSH probe because 'ssh' is not installed."
+        return 0
+    fi
 
+    TEMP_DIR="$(mktemp -d)"
+    local probe_log="$TEMP_DIR/ssh_probe.log"
+
+    local -a ssh_cmd=(
+        ssh -vvv
+        -p "$TARGET_PORT"
+        -o BatchMode=yes
+        -o ConnectTimeout=8
+        -o StrictHostKeyChecking=no
+        -o UserKnownHostsFile=/dev/null
+    )
+    if [[ -n "$TARGET_KEY" && -f "$TARGET_KEY" ]]; then
+        ssh_cmd+=(-i "$TARGET_KEY" -o IdentitiesOnly=yes)
+    fi
+    ssh_cmd+=("${TARGET_USER}@${TARGET_HOST}" "exit")
+
+    log_info "Running non-destructive SSH handshake probe to ${TARGET_USER}@${TARGET_HOST}:${TARGET_PORT}..."
+    "${ssh_cmd[@]}" >"$probe_log" 2>&1
+    local ssh_rc=$?
+
+    if [[ $ssh_rc -eq 0 ]]; then
+        log_pass "SSH handshake & authentication SUCCEEDED with your key!"
+        echo ""
+        echo "  Wait — it actually connected in our test! Why might it have failed for you earlier?"
+        echo "  Often it's because a wrong flag, wrong user, or ssh-config mismatch was used."
+        offer_ssh_config_entry
+        return 0
+    fi
+
+    echo ""
+    log_warn "SSH probe failed (exit code $ssh_rc). Analyzing verbose handshake log..."
+
+    # Pattern analysis on ssh -vvv output
     if grep -qi "UNPROTECTED PRIVATE KEY FILE" "$probe_log"; then
-        HANDSHAKE_STAGE="auth-failed"
-        CONNECTION_VERDICT="AUTH_FAILED"
         log_fail "Root Cause: Private key permissions are too open ('UNPROTECTED PRIVATE KEY FILE')."
         add_root_cause "Private key permissions are too open."
     fi
 
     if grep -qi "Connection refused" "$probe_log"; then
-        HANDSHAKE_STAGE="tcp-failed"
-        CONNECTION_VERDICT="PORT_REFUSED"
         log_fail "Root Cause: Connection refused on port ${TARGET_PORT}."
         add_root_cause "VPS sshd is not listening on port ${TARGET_PORT}."
     elif grep -qiE "Operation timed out|Connection timed out" "$probe_log"; then
-        HANDSHAKE_STAGE="tcp-failed"
-        CONNECTION_VERDICT="PORT_TIMEOUT"
         log_fail "Root Cause: Connection timed out."
         add_root_cause "Network/firewall is blocking TCP port ${TARGET_PORT}."
     elif grep -qi "Could not resolve hostname" "$probe_log"; then
-        HANDSHAKE_STAGE="tcp-failed"
-        CONNECTION_VERDICT="DNS_FAILED"
         log_fail "Root Cause: DNS could not resolve '${TARGET_HOST}'."
         add_root_cause "DNS resolution failed for '${TARGET_HOST}'."
     elif grep -qi "No route to host" "$probe_log"; then
-        HANDSHAKE_STAGE="tcp-failed"
-        CONNECTION_VERDICT="NETWORK_UNREACHABLE"
         log_fail "Root Cause: No route to host."
         add_root_cause "No network route to ${TARGET_HOST} (VPS may be offline or local network/VPN issue)."
-    elif grep -qiE "Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED" "$probe_log"; then
-        HANDSHAKE_STAGE="hostkey-failed"
-        CONNECTION_VERDICT="HANDSHAKE_FAILED"
-        log_fail "Root Cause: Host key verification failed."
-        add_root_cause "Host key mismatch in ~/.ssh/known_hosts for ${TARGET_HOST}."
-    elif grep -qiE "ProxyCommand|ProxyJump|stdio forwarding failed" "$probe_log"; then
-        HANDSHAKE_STAGE="tcp-failed"
-        CONNECTION_VERDICT="HANDSHAKE_FAILED"
-        log_fail "Root Cause: ProxyJump / ProxyCommand failed before reaching ${TARGET_HOST}."
-        add_root_cause "SSH ProxyJump or ProxyCommand failed."
     elif grep -qi "Too many authentication failures" "$probe_log"; then
-        HANDSHAKE_STAGE="auth-failed"
-        CONNECTION_VERDICT="AUTH_FAILED"
         log_fail "Root Cause: Too many authentication failures (server disconnected after too many key attempts)."
         add_root_cause "Too many SSH keys offered before the right one; needs 'IdentitiesOnly yes' in ~/.ssh/config."
         offer_ssh_config_entry
     elif grep -qiE "no matching host key type found|no matching key exchange method|no matching cipher" "$probe_log"; then
-        HANDSHAKE_STAGE="kex-failed"
-        CONNECTION_VERDICT="HANDSHAKE_FAILED"
         log_fail "Root Cause: Legacy SSH algorithm mismatch between your modern client and an older VPS."
         add_root_cause "SSH algorithm/key-type mismatch (older VPS requires legacy ssh-rsa or KEX algorithms)."
         if ask_yes_no "Add legacy compatibility options for '${TARGET_HOST}' in ~/.ssh/config?" "Y"; then
             add_legacy_ssh_config_entry
         fi
     elif grep -qiE "kex_exchange_identification|Connection closed by remote host|Connection reset by peer" "$probe_log"; then
-        HANDSHAKE_STAGE="banner-failed"
-        CONNECTION_VERDICT="HANDSHAKE_FAILED"
         log_fail "Root Cause: Server closed connection immediately during banner/key exchange."
         log_explain "This is commonly caused by Fail2Ban banning your IP, /etc/hosts.deny, or MaxStartups rate-limiting on the VPS."
         add_root_cause "VPS closed connection during handshake (likely Fail2Ban IP ban or /etc/hosts.deny)."
         add_manual_step "Open VPS Web Console and run 'ssh-doctor.sh --vps' to check Fail2Ban and unban your IP."
     elif grep -qi "Permission denied" "$probe_log"; then
-        HANDSHAKE_STAGE="auth-failed"
-        CONNECTION_VERDICT="AUTH_FAILED"
+        # Extract supported auth methods from debug log
         local auth_methods=""
         auth_methods="$(grep -i "Authentications that can continue:" "$probe_log" | tail -n1 | sed 's/.*Authentications that can continue: //' || true)"
         log_fail "Root Cause: Authentication failed ('Permission denied')."
         if [[ -n "$auth_methods" ]]; then
             log_info "Server accepts these authentication methods: ${C_BOLD}${auth_methods}${C_RESET}"
-        fi
-
-        if grep -qiE "read_passphrase|passphrase|Agent admitted failure" "$probe_log"; then
-            log_warn "Your private key appears to be passphrase-protected and is not loaded in ssh-agent."
-            add_root_cause "Private key requires a passphrase and is not loaded in ssh-agent."
-            if [[ -n "$TARGET_KEY" ]]; then
-                add_manual_step "Load your key into ssh-agent before connecting: ssh-add ${TARGET_KEY}"
-            fi
         fi
 
         if [[ "$auth_methods" == *"publickey"* ]] && [[ "$auth_methods" != *"password"* ]]; then
@@ -1229,69 +1043,9 @@ classify_ssh_probe_failure() {
             add_root_cause "Permission denied by VPS for user '${TARGET_USER}'."
         fi
     else
-        HANDSHAKE_STAGE="kex-failed"
-        CONNECTION_VERDICT="HANDSHAKE_FAILED"
         log_warn "Could not match a single standard error. Last 12 lines of ssh -vvv:"
         tail -n 12 "$probe_log" | sed 's/^/         /'
     fi
-}
-
-run_ssh_probe() {
-    section_header "Step 6: Deep SSH Handshake Diagnosis (ssh -vvv)"
-    if ! command_exists ssh; then
-        log_warn "Skipping SSH probe because 'ssh' is not installed."
-        return 0
-    fi
-
-    TEMP_DIR="$(mktemp -d)"
-    local probe_log="$TEMP_DIR/ssh_probe.log"
-
-    local -a ssh_cmd=(
-        ssh -vvv
-        -p "$TARGET_PORT"
-        -o BatchMode=yes
-        -o ConnectTimeout=8
-        -o StrictHostKeyChecking=no
-        -o UserKnownHostsFile=/dev/null
-    )
-    if [[ -n "$TARGET_KEY" && -f "$TARGET_KEY" ]]; then
-        ssh_cmd+=(-i "$TARGET_KEY" -o IdentitiesOnly=yes)
-    fi
-    ssh_cmd+=("${TARGET_USER}@${TARGET_HOST}" "exit")
-
-    log_info "Running non-destructive SSH handshake probe to ${TARGET_USER}@${TARGET_HOST}:${TARGET_PORT}..."
-    "${ssh_cmd[@]}" >"$probe_log" 2>&1
-    local ssh_rc=$?
-
-    if [[ $ssh_rc -eq 0 ]]; then
-        HANDSHAKE_STAGE="connected"
-        CONNECTION_VERDICT="REACHABLE_AND_AUTH_OK"
-        log_pass "SSH handshake & authentication SUCCEEDED with your key!"
-        echo ""
-        echo "  Wait — it actually connected in our test! Why might it have failed for you earlier?"
-        echo "  Often it's because a wrong flag, wrong user, or ssh-config mismatch was used."
-        offer_ssh_config_entry
-        return 0
-    fi
-
-    echo ""
-    log_warn "SSH probe failed (exit code $ssh_rc). Analyzing verbose handshake log..."
-
-    # Check if IPv6 failed on a hostname and IPv4 (-4) works
-    if [[ "$IP_FAMILY" != "ipv4" ]] && grep -qiE "Address family not supported|Network is unreachable" "$probe_log"; then
-        local ipv4_probe_log="$TEMP_DIR/ssh_probe_v4.log"
-        if ssh -4 -p "$TARGET_PORT" -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-            ${TARGET_KEY:+-i "$TARGET_KEY" -o IdentitiesOnly=yes} "${TARGET_USER}@${TARGET_HOST}" "exit" >"$ipv4_probe_log" 2>&1; then
-            log_warn "IPv6 connection failed, but IPv4 (ssh -4) SUCCEEDED!"
-            add_root_cause "IPv6 routing/connectivity to ${TARGET_HOST} is broken, while IPv4 works."
-            add_manual_step "Connect using 'ssh -4 ${TARGET_USER}@${TARGET_HOST}' or add 'AddressFamily inet' to ~/.ssh/config."
-            HANDSHAKE_STAGE="connected"
-            CONNECTION_VERDICT="REACHABLE_AND_AUTH_OK"
-            return 0
-        fi
-    fi
-
-    classify_ssh_probe_failure "$probe_log"
 
     echo ""
     if ask_yes_no "Would you like to save/update a clean shortcut in ~/.ssh/config for easy connecting?" "N"; then
@@ -1403,8 +1157,7 @@ run_vps_diagnostics() {
         add_root_cause "openssh-server is not installed on the VPS."
         if ask_yes_no "Install openssh-server now?" "Y"; then
             if command_exists apt-get; then
-                run_fix_cmd "Update apt package index" $SUDO apt-get update && \
-                    run_fix_cmd "Install openssh-server" $SUDO apt-get install -y openssh-server
+                run_fix_cmd "Install openssh-server" $SUDO apt-get update && $SUDO apt-get install -y openssh-server
             elif command_exists dnf; then
                 run_fix_cmd "Install openssh-server" $SUDO dnf install -y openssh-server
             elif command_exists yum; then
@@ -1522,8 +1275,7 @@ run_vps_diagnostics() {
             log_fail "firewalld is active and may be blocking port ${listen_port}!"
             add_root_cause "VPS firewalld is blocking port ${listen_port}."
             if ask_yes_no "Allow port ${listen_port}/tcp in firewalld permanently?" "Y"; then
-                run_fix_cmd "Allow ${listen_port}/tcp in firewalld" $SUDO firewall-cmd --permanent --add-port="${listen_port}/tcp" && \
-                    run_fix_cmd "Reload firewalld" $SUDO firewall-cmd --reload
+                run_fix_cmd "Allow ${listen_port}/tcp in firewalld" $SUDO firewall-cmd --permanent --add-port="${listen_port}/tcp" && $SUDO firewall-cmd --reload
             fi
         fi
     fi
@@ -1790,11 +1542,6 @@ render_health_report_text() {
     printf "Machine     : %s (%s)\n" "$(hostname 2>/dev/null || echo unknown)" "$OS_TYPE"
     printf "Mode        : %s (dry-run: %s)\n" "$MODE" "$DRY_RUN"
     printf "Target      : %s\n" "$target_display"
-    if [[ "$MODE" == "local" ]]; then
-        printf "Resolved IP : %s (%s) | Port: %s | Stage: %s\n" \
-            "${RESOLVED_IP:-unresolved}" "${IP_CLASS:-unknown}" "$PORT_STATUS" "$HANDSHAKE_STAGE"
-        printf "Verdict     : %s%s%s\n" "$c_bold" "$CONNECTION_VERDICT" "$c_reset"
-    fi
     printf "\n"
     printf "Health Score: %s%s%d%% [%s] (%s)%s\n" "$c_status" "$c_bold" "$HEALTH_SCORE" "$bar" "$HEALTH_STATUS" "$c_reset"
     printf "Checks      : %s%d Passed%s | %s%d Warnings%s | %s%d Failed%s\n" \
@@ -1871,11 +1618,6 @@ render_health_report_markdown() {
     printf "| **Machine** | %s (%s) |\n" "$(hostname 2>/dev/null || echo unknown)" "$OS_TYPE"
     printf "| **Mode** | %s (dry-run: %s) |\n" "$MODE" "$DRY_RUN"
     printf "| **Target** | %s |\n" "$target_display"
-    if [[ "$MODE" == "local" ]]; then
-        printf "| **Resolved IP** | %s (%s) |\n" "${RESOLVED_IP:-unresolved}" "${IP_CLASS:-unknown}"
-        printf "| **Port / Stage** | %s / %s |\n" "$PORT_STATUS" "$HANDSHAKE_STAGE"
-        printf "| **Verdict** | **%s** |\n" "$CONNECTION_VERDICT"
-    fi
     printf "| **Health Score** | **%d%% (%s)** |\n" "$HEALTH_SCORE" "$HEALTH_STATUS"
     printf "| **Checks** | %d Passed / %d Warnings / %d Failed |\n\n" \
         "${#FINDINGS_PASS[@]}" "${#FINDINGS_WARN[@]}" "${#FINDINGS_FAIL[@]}"
@@ -1969,13 +1711,8 @@ render_health_report_json() {
     printf "  \"dry_run\": %s,\n" "$DRY_RUN"
     printf "  \"target\": {\n"
     printf "    \"host\": \"%s\",\n" "$(json_escape "$TARGET_HOST")"
-    printf "    \"resolved_ip\": \"%s\",\n" "$(json_escape "$RESOLVED_IP")"
-    printf "    \"ip_class\": \"%s\",\n" "$(json_escape "$IP_CLASS")"
     printf "    \"user\": \"%s\",\n" "$(json_escape "$TARGET_USER")"
-    printf "    \"port\": \"%s\",\n" "$(json_escape "$TARGET_PORT")"
-    printf "    \"port_status\": \"%s\",\n" "$(json_escape "$PORT_STATUS")"
-    printf "    \"handshake_stage\": \"%s\",\n" "$(json_escape "$HANDSHAKE_STAGE")"
-    printf "    \"verdict\": \"%s\"\n" "$(json_escape "$CONNECTION_VERDICT")"
+    printf "    \"port\": \"%s\"\n" "$(json_escape "$TARGET_PORT")"
     printf "  },\n"
     printf "  \"health_score\": %d,\n" "$HEALTH_SCORE"
     printf "  \"status\": \"%s\",\n" "$(json_escape "$HEALTH_STATUS")"
@@ -2050,14 +1787,13 @@ main() {
 
     if [[ "$MODE" == "local" ]]; then
         if [[ "$NON_INTERACTIVE" == true ]]; then
+            TARGET_USER="${TARGET_USER:-root}"
+            TARGET_PORT="${TARGET_PORT:-22}"
+            AUTH_PREF="${AUTH_PREF:-unknown}"
             if [[ -z "$TARGET_HOST" ]]; then
                 log_fail "In --non-interactive --local mode, --host <host> is required."
                 exit 1
             fi
-            resolve_ssh_config_target
-            TARGET_USER="${TARGET_USER:-root}"
-            TARGET_PORT="${TARGET_PORT:-22}"
-            AUTH_PREF="${AUTH_PREF:-unknown}"
         else
             gather_local_inputs
         fi
