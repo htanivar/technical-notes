@@ -1,0 +1,18 @@
+ssh -vvv -p 2222 git@github.jaganathan.co.uk
+debug1: OpenSSH_10.2p1 Ubuntu-2ubuntu3.2, OpenSSL 3.5.5 27 Jan 2026
+debug3: Running on Linux 7.0.0-22-generic #22-Ubuntu SMP PREEMPT_DYNAMIC Mon May 25 15:54:34 UTC 2026 x86_64
+debug3: Started with: ssh -vvv -p 2222 git@github.jaganathan.co.uk
+debug1: Reading configuration data /home/ravi/.ssh/config
+debug1: /home/ravi/.ssh/config line 1: Applying options for github.jaganathan.co.uk
+debug1: Reading configuration data /etc/ssh/ssh_config
+debug3: /etc/ssh/ssh_config line 19: Including file /etc/ssh/ssh_config.d/20-systemd-ssh-proxy.conf depth 0
+debug1: Reading configuration data /etc/ssh/ssh_config.d/20-systemd-ssh-proxy.conf
+debug1: /etc/ssh/ssh_config line 21: Applying options for *
+debug3: expanded UserKnownHostsFile '~/.ssh/known_hosts' -> '/home/ravi/.ssh/known_hosts'
+debug3: expanded UserKnownHostsFile '~/.ssh/known_hosts2' -> '/home/ravi/.ssh/known_hosts2'
+debug2: resolving "github.jaganathan.co.uk" port 2222
+debug3: resolve_host: lookup github.jaganathan.co.uk:2222
+debug3: channel_clear_timeouts: clearing
+debug3: ssh_connect_direct: entering
+debug1: Connecting to github.jaganathan.co.uk [69.197.134.216] port 2222.
+debug3: set_sock_tos: set socket 3 IP_TOS 0xb8
