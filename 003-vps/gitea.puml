@@ -1,0 +1,50 @@
+@startuml
+title Gitea SSH Access via ProxyJump (Bypassing Blocked Port 2222)
+skinparam componentStyle rectangle
+skinparam backgroundColor #FFFFFF
+
+actor "ravi\n(rbot-prod)" as client
+
+cloud "Internet / DNS\ngithub.jaganathan.co.uk -> xx.xx.xx.216" as net
+
+node "Database Mart Edge Firewall" as fw {
+  portin "TCP 22 (Allowed)" as p22
+  portin "TCP 2222 (Blocked)" as p2222
+}
+
+node "ravinath-prod (xx.xx.xx.216)" as prod {
+  component "Host SSH Daemon\n(User: ravi | Port 22)" as sshd
+  interface "Localhost\n127.0.0.1:2222" as lo2222
+  component "Docker Engine\n(0.0.0.0:2222 -> 172.18.0.3:22)" as docker
+  component "Gitea Container\n(172.18.0.3:22 | User: git)" as gitea
+}
+
+' Blocked direct path
+client -[#red,dashed]-> p2222 : 1. Direct SSH to :2222\n(Dropped by Provider)
+
+' Working ProxyJump path
+client -[#green,bold]-> p22 : 2a. Hop 1 (ravinath-jump)\nssh ravi@github.jaganathan.co.uk:22\nAuth: ~/.ssh/id_rsa
+p22 -[#green,bold]-> sshd
+sshd -[#green,bold]-> lo2222 : 2b. Hop 2 (ProxyJump tunnel)\nForwards to 127.0.0.1:2222
+lo2222 -[#green,bold]-> docker
+docker -[#green,bold]-> gitea : 2c. Docker Bridge (br-8ec016067e0b)\ngit@github.jaganathan.co.uk\nAuth: ~/.ssh/id_rsa -> Gitea SSH Key
+
+note bottom of client
+  **~/.ssh/config (on rbot-prod):**
+  Host ravinath-jump
+      HostName github.jaganathan.co.uk
+      User ravi
+      Port 22
+      IdentityFile ~/.ssh/id_rsa
+      IdentitiesOnly yes
+
+  Host github.jaganathan.co.uk
+      HostName 127.0.0.1
+      User git
+      Port 2222
+      ProxyJump ravinath-jump
+      IdentityFile ~/.ssh/id_rsa
+      IdentitiesOnly yes
+end note
+
+@enduml
